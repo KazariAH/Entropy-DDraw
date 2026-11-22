@@ -46,6 +46,11 @@ if ($Test -or $UnitTest) {
     if ($LASTEXITCODE -ne 0) { throw 'blittest build failed' }
     & $bexe
     if ($LASTEXITCODE -ne 0) { throw 'blittest failed' }
+    $uexe = Join-Path $root 'build\cursorplantest.exe'
+    cmd /c "`"$vcvars`" x86 >nul && cl /nologo /W4 /WX /EHsc /O2 /MT /Fo`"$obj\\`" /Fe`"$uexe`" `"$root\tests\cursorplantest.cpp`" `"$root\src\cursorplan.cpp`""
+    if ($LASTEXITCODE -ne 0) { throw 'cursorplantest build failed' }
+    & $uexe
+    if ($LASTEXITCODE -ne 0) { throw 'cursorplantest failed' }
 }
 
 if ($Test) {

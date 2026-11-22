@@ -1,6 +1,7 @@
 // Window handling: subclassing, windowed emulation of exclusive fullscreen,
 // optional real mode switch, DPI awareness and cursor-API remapping.
 #include "qdd.h"
+#include "cursorplan.h"
 #include <tlhelp32.h>
 #include <string.h>
 #include <stdio.h>
@@ -164,6 +165,7 @@ static volatile LONG s_gameShowDelta;
 static LONG s_cursorBase = 0x7FFFFFFF;           // the counter of the game thread minus the game's own calls (window_attach)
 static LONG s_cursorRaised;                      // ShowCursor(TRUE) calls of ours not yet undone (game thread only)
 static volatile LONG s_cursorCheckDue;           // the render thread found the pointer hidden while it should show
+static CursorHold s_cursorHold;
 
 typedef int(WINAPI *PFN_ShowCursor)(BOOL);
 static PFN_ShowCursor r_ShowCursor;   // keepcursor / cursorprobe: the real ShowCursor behind our hook of the game's import
@@ -185,7 +187,7 @@ static int cursor_counter()
 // the owner's repro) QEC draws no pointer of its own at all, so a game that had hidden the system pointer (a mission,
 // count -2) left nothing visible over its window: then the system pointer is shown whatever the count says.
 // why: counter, frames and the rule that decided, for the log; kind: which rule (CW_*), for the transition log.
-enum { CW_LEFT = 0, CW_COUNT, CW_INACTIVE, CW_FRAMES };
+enum { CW_LEFT = 0, CW_COUNT, CW_INACTIVE, CW_FRAMES, CW_HOLD };
 
 // the foreground window's program when it is not ours ("Notepad.exe pid 123"); false = ours (the game, its dialogs) or none
 static bool foreign_foreground(char *name, int n)
@@ -233,6 +235,14 @@ static bool cursor_wanted(char *why, int n, int *kind = NULL)
         if (kind) *kind = CW_INACTIVE;
         return true;
     }
+    POINT hp;
+    if (s_cursorHold.on && GetCursorPos(&hp) && cursor_hold_step(&s_cursorHold, hp.x, hp.y)) {
+        _snprintf_s(why, n, _TRUNCATE, "rule: focus regained, the pointer has not moved since - the system pointer is shown "
+                    "until it moves (the game redraws its own then); its ShowCursor count %ld%s", intent,
+                    tracked ? "" : " (not tracked)");
+        if (kind) *kind = CW_HOLD;
+        return true;
+    }
     if (tracked) {
         bool want = intent >= 0;
         _snprintf_s(why, n, _TRUNCATE, "rule: the game is in front, its own ShowCursor count %ld (%s); %s (not used)", intent,
@@ -273,11 +283,8 @@ static bool cursor_keep(HWND h, bool setShape)
         }
         return false;
     }
-    int raised = 0, before = cursor_counter();
-    while (before + raised < 0 && raised < 64) {
-        ShowCursor(TRUE);
-        raised++;
-    }
+    int before = cursor_counter(), raised = cursor_raises(before, 64);
+    for (int i = 0; i < raised; i++) ShowCursor(TRUE);
     s_cursorRaised += raised;
     HCURSOR cls = (HCURSOR)GetClassLongPtrA(h, GCLP_HCURSOR);
     HCURSOR shape = cls ? cls : LoadCursorA(NULL, (LPCSTR)IDC_ARROW);
@@ -294,6 +301,19 @@ static bool cursor_keep(HWND h, bool setShape)
                   "to %s %p", before, before < 0 ? " (below 0)" : "", was ? "a cursor was set" : "no cursor was set (NULL)",
                   raised, s_cursorRaised, cls ? "the class cursor" : "the arrow", shape);
     return setShape;
+}
+
+static bool pointer_in_client(HWND h)
+{
+    POINT p;
+    RECT c;
+    if (!GetCursorPos(&p) || !GetClientRect(h, &c))
+        return false;
+    HWND under = WindowFromPoint(p);
+    if (!under || (under != h && !IsChild(h, under)))
+        return false;
+    ScreenToClient(h, &p);
+    return PtInRect(&c, p) != 0;
 }
 
 static void release_stuck_keys(const char *why);
@@ -612,9 +632,14 @@ static LRESULT CALLBACK sub_proc(HWND h, UINT m, WPARAM w, LPARAM l)
         log_event("WM_ACTIVATEAPP %d", (int)(w != 0));
         if (g_cfg.keepCursor) {
             // Q179: the focus changed - the pointer over the game is decided again now, not at the next mouse move
+            POINT hp;
+            if (w && GetCursorPos(&hp))
+                cursor_hold_arm(&s_cursorHold, hp.x, hp.y);
+            else
+                cursor_hold_clear(&s_cursorHold);
             log_event("cursor: game window %s (counter %d, ours outstanding %ld)", w ? "active again" : "inactive - another program has the focus",
                       cursor_counter(), s_cursorRaised);
-            cursor_keep(h, false);
+            cursor_keep(h, w && pointer_in_client(h));
         }
         if (!w) {
             release_stuck_buttons("focus lost");
