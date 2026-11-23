@@ -288,8 +288,15 @@ static bool cursor_keep(HWND h, bool setShape)
     s_cursorRaised += raised;
     HCURSOR cls = (HCURSOR)GetClassLongPtrA(h, GCLP_HCURSOR);
     HCURSOR shape = cls ? cls : LoadCursorA(NULL, (LPCSTR)IDC_ARROW);
+    // Q194: a counter of 0 is not enough - the game also calls SetCursor(NULL) when it switches to the pointer it draws
+    // into the picture, and it does not always set a shape again when it comes back to the menus. The system pointer then
+    // has no shape (CURSOR_SHOWING clear / hCursor NULL) while its display counter says "shown", so nothing is drawn until
+    // some later WM_SETCURSOR happens to set one (the owner: the pointer came back only after closing the Esc panel).
+    CURSORINFO ci;
+    ci.cbSize = sizeof(ci);
+    bool noShape = !GetCursorInfo(&ci) || ci.hCursor == NULL || (ci.flags & CURSOR_SHOWING) == 0;
     HCURSOR was = NULL;
-    if (setShape || raised)
+    if (setShape || raised || noShape)
         was = SetCursor(shape);
     if (lastState != kind) {
         lastState = kind;
@@ -1020,7 +1027,7 @@ void window_cursor_tick()
         HWND under = WindowFromPoint(p);
         if (!under || GetAncestor(under, GA_ROOT) != h || s_cursorCheckDue)
             return;
-        bool showing = (k.flags & CURSOR_SHOWING) != 0, want = cursor_wanted(why, sizeof(why));
+        bool showing = (k.flags & CURSOR_SHOWING) != 0 && k.hCursor != NULL, want = cursor_wanted(why, sizeof(why));
         // hidden but wanted: show it; showing with raises of ours but not wanted (focus back in a mission): give them back
         if ((!showing && want) || (showing && !want && s_cursorRaised > 0)) {
             InterlockedExchange(&s_cursorCheckDue, 1);   // done on the game thread (the counter is the game thread's)
