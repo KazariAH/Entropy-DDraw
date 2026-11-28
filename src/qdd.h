@@ -107,7 +107,7 @@ bool png_write(const char *path, const DWORD *rgba, int w, int h);   // pixels R
 // Configuration (config.cpp) - ddraw.ini next to the DLL, section [ddraw]
 // ---------------------------------------------------------------------------
 enum ScaleMode { SCALE_STRETCH, SCALE_ASPECT, SCALE_INTEGER };
-enum RendererMode { RENDERER_AUTO, RENDERER_OPENGL, RENDERER_GDI };
+enum RendererMode { RENDERER_AUTO, RENDERER_OPENGL, RENDERER_GDI, RENDERER_D3D9 };
 enum CrashDumpMode { CRASHDUMP_OFF, CRASHDUMP_NORMAL, CRASHDUMP_FULL };
 enum DpiMode { DPI_OFF, DPI_SYSTEM, DPI_PERMONITOR };
 
@@ -149,10 +149,11 @@ struct Config {
     int  fixChilds;       // 1: the game's child windows (QEC dialogs) are invalidated when they appear / change, so the
                           // game paints them (it draws those screens into the primary only on WM_PAINT); 0: off
     bool childPaint;      // fixchilds: the picture under each visible child window is painted into it after a present
+    bool showPaint;       // Q180 fixchilds + childpaint: a dialog being shown gets the picture on screen at once (game thread)
     int  childRepaint;    // fixchilds: 0 = never invalidate the dialogs, 1 = dialogs only (as the game does), 2 = dialogs + controls
     int  lockCursor;      // 0 off, 1 = cursor confined to the picture while a button is held (default), 2 = after a click (cnc-like)
     bool keepClipChildren;// with fixchilds + childpaint: leave WS_CLIPCHILDREN on the game window (QEC briefing text)
-    int  renderer;        // RendererMode (auto: OpenGL, GDI when no usable GL context)
+    int  renderer;        // RendererMode (auto: OpenGL, GDI when no usable GL context; d3d9: Direct3D 9 device, else as auto)
     bool forceGlFail;     // debug: the OpenGL context counts as failed (tests the auto fallback)
     int  crashDump;       // CrashDumpMode of the dump the unhandled exception filter writes
     int  crashTest;       // debug: 2 s after the first present the render thread raises an exception (1) / writes to NULL (2)
@@ -296,8 +297,9 @@ void render_force();                             // window event: complete re-up
 void compute_viewport(int cw, int ch, int iw, int ih, RECT *vp); // image placement inside the client area
 bool render_paused();
 void render_screenshot();                        // keyscreenshot: save the picture on the next tick
-const char *render_backend();                    // "OpenGL" / "GDI" once the render thread has chosen
+const char *render_backend();                    // "OpenGL" / "Direct3D9" / "GDI" once the render thread has chosen
 void render_rebuild(const char *why);           // new texture + complete upload (display mode / presentation change)
+bool render_paint_now(HDC dc, int ox, int oy);   // Q180 game thread: the picture on screen now into dc at (ox, oy) of the client
 
 // window.cpp
 void window_attach(HWND hwnd);

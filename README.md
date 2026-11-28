@@ -37,7 +37,7 @@ Syringe.exe "gamemd.exe" -SPAWN -CD -SPEEDCONTROL -LOG
 | `windowscale` | `0` | 模拟窗口的初始客户区倍数；0 = 能放进工作区的最大整数倍 |
 | `scale` | `aspect` | 窗口被拉伸时图像怎么填：`stretch` / `aspect` / `integer` |
 | `linear` | `false` | 非整数倍缩放时用 `GL_LINEAR`（默认最近邻） |
-| `vsync` | `false` | 通过 `wglGetProcAddress("wglSwapIntervalEXT")` 设置；取不到就跳过 |
+| `vsync` | `false` | OpenGL：通过 `wglGetProcAddress("wglSwapIntervalEXT")` 设置，取不到就跳过；`renderer=d3d9`：`PresentationInterval` = `D3DPRESENT_INTERVAL_ONE` / `IMMEDIATE` |
 | `maxfps` | `0` | 呈现上限；0 = 只要游戏改了画面就呈现 |
 | `hookmouse` | `true` | 模拟全屏时重映射光标/坐标 API（见下文） |
 | `dpi` | `permonitor` | 加载时声明的 DPI 感知（新 API 全部动态获取）：`permonitor` = 每显示器 v2（各显示器都是真实像素；移到缩放不同的显示器时客户区像素尺寸不变，只换边框）；`system` = 所有显示器用一个 DPI；`off` = 不声明（Windows 按位图拉伸窗口）。重启生效，日志写实际生效的感知方式和系统 / 显示器 / 窗口 DPI。旧键 `dpiaware=false` 等同 `off` |
@@ -63,7 +63,7 @@ Syringe.exe "gamemd.exe" -SPAWN -CD -SPEEDCONTROL -LOG
 | `fix_not_responding` | `false` | 游戏线程在我们的绘制调用（Lock / Blt / BltFast / Flip）里、且 1 秒没取过消息时：`false` = `PeekMessage(PM_NOREMOVE\|PM_QS_INPUT)` 一次（Windows 就不会判定“未响应”）；`true` = 取出并分派一条窗口消息。呈现线程每秒检查一次：游戏线程 2 秒没有绘制调用且 250 ms 内不回应 `WM_NULL` 记为“long frame”，`IsHungAppWindow` 为真记为 “NOT RESPONDING” |
 | `game_handles_close` | `false` | `true` = 关闭按钮 / Alt+F4 / `WM_CLOSE` 完全交给游戏。`false` = 先让游戏自己处理（QEC 点 × 或 Alt+F4 会自己退出）；0.4 秒后若游戏弹出了新的对话框（询问 / 存档界面）就什么都不做，否则向游戏线程投递 `WM_QUIT`，点击后 3 秒进程还在则恢复显示模式、保存窗口状态后结束进程（退出码 0） |
 | `flipclear` | `false` | `Flip` 后把新的后备缓冲清黑，`SetDisplayMode` 后清空主表面和后备缓冲，`Restore` 清空该表面；之后都整幅重传。`IsLost` 恒为 `DD_OK`（表面在系统内存里，从不丢失） |
-| `renderer` | `auto` | `auto` = OpenGL；建上下文失败（`ChoosePixelFormat` / `SetPixelFormat` / `wglCreateContext` / `wglMakeCurrent`），或只有微软软件实现 “GDI Generic”（没装显卡驱动、远程桌面）时退到 GDI，日志写明原因。`opengl` = 只用 OpenGL（失败就没有画面）。`gdi` = 不建 GL 上下文，`StretchDIBits` 直接画到窗口 DC（16 位按 5-6-5 位域、8 位带调色板颜色表；黑边单独填，缩放与 `scale` 相同，`linear=true` 时用 `HALFTONE`） |
+| `renderer` | `auto` | `auto` = OpenGL；建上下文失败（`ChoosePixelFormat` / `SetPixelFormat` / `wglCreateContext` / `wglMakeCurrent`），或只有微软软件实现 “GDI Generic”（没装显卡驱动、远程桌面）时退到 GDI，日志写明原因。`opengl` = 只用 OpenGL（失败就没有画面）。`gdi` = 不建 GL 上下文，`StretchDIBits` 直接画到窗口 DC（16 位按 5-6-5 位域、8 位带调色板颜色表；黑边单独填，缩放与 `scale` 相同，`linear=true` 时用 `HALFTONE`）。`d3d9` = 用真实的 Direct3D 9 设备呈现（见下文 “renderer=d3d9”），没有 D3D9 设备时记录原因并按 `auto` 退到 OpenGL / GDI |
 | `crashdump` | `true` | 崩溃取证（见下文“崩溃报告”）：`true` = 栈、数据段、句柄、寄存器/栈指向的内存（QEC 约 13 MB）；`full` = 整个进程内存（QEC 约 500 MB）；`false` = 只写文字报告。只保留最新 5 份 |
 | `center_window` | `false` | 窗口态启动时把窗口（含边框）放到游戏创建窗口时所在显示器（Q144 起不再固定主屏）的工作区正中，尺寸不变；覆盖 `savesettings` 记住的位置 |
 | `remove_menu` | `false` | 去掉游戏窗口的菜单栏（`SetMenu(NULL)`），客户区尺寸保持不变 |
@@ -82,6 +82,7 @@ Syringe.exe "gamemd.exe" -SPAWN -CD -SPEEDCONTROL -LOG
 | `vsynctest` | `false` | 调试：呈现线程不等待、连续呈现（测量帧间隔 / 验证 vsync） |
 | `framesync` | `true` | Q165：游戏把整幅画面拷到主表面（QEC 每帧一次整幅 Blt）期间，每帧只上传、呈现一次；两帧之间的局部写入不上传（下一帧的整幅拷贝里已包含）。超过 `framefallback` ms 没有整帧拷贝（菜单、对话框、简报）时回到逐次变化即呈现的方式 |
 | `framefallback` | `50` | `framesync` 的回退时间（ms，10–500）。应大于游戏的一帧（30 fps = 33.3 ms），否则局部写入会抢在下一帧之前被上传 |
+| `showpaint` | `true` | Q180，`fixchilds=1` + `childpaint=true` 时生效：游戏的对话框（子窗口）将要显示时，在游戏线程上立刻把**当前屏幕上的画面**（影子副本，上一次呈现上传的内容）画进它将覆盖的区域（显示前经游戏窗口的 cache DC，显示后再画进对话框本身）。否则新对话框在呈现线程下一次 childpaint 之前（子窗口检查 50 ms + 一次呈现）显示的是这块窗口上次被画进去的像素：第一次 Esc 菜单闪简报、选项页闪 Esc 菜单、重开 / 结算框闪很早的游戏画面。日志 `showpaint: …`（前 20 次）。`false` = Q180 之前的行为 |
 | `renderpriority` | `0` | 实验（Q164）：呈现线程优先级（`SetThreadPriority`），0 = 正常，1 = 高于正常（cnc-ddraw 的值）。QEC 拖动地图时实测 1 没有让呈现间隔更均匀，游戏线程反而在我们的 Blt / Unlock 里多花约 40 ms/s，所以默认保持 0 |
 | `emptypresents` | `true` | 实验（Q164）：`true` = 游戏的绘制调用唤醒呈现线程、却没有带来新内容时也呈现一次（一直以来的做法）；`false` = 跳过（拖动地图时约每秒 30 次） |
 | `pacestats` | `false` | 调试：每 10 秒在 ddraw.log 写呈现间隔的 p50/p90/p99/最大值（任何模式；`presentsync=true` 时总是写），以及每次呈现的上传耗时百分位和上传字节数 |
@@ -96,6 +97,7 @@ src/ddraw_main.cpp DllMain、导出函数、IDirectDraw/2/4/7 对象（3 个接�
 src/surface.cpp    IDirectDrawSurface v1..v7（一张超集 vtable；v1..v4 都是 v7 的前缀）
 src/palclip.cpp    IDirectDrawPalette、IDirectDrawClipper
 src/render.cpp     呈现线程：主表面脏矩形 → RGBA 暂存 → glTexSubImage2D → 一个四边形 → SwapBuffers
+src/render_d3d9.cpp renderer=d3d9：同一呈现线程的影子副本 → D3D9 纹理 → 游戏尺寸渲染目标 → 后备缓冲 → Present
 src/window.cpp     子类化游戏窗口、窗口化模拟 / 真全屏、DPI、光标 API 的 IAT 重映射
 src/log.cpp        计数器、矩形尺寸直方图、事件日志；每 5 秒落盘
 src/config.cpp     ddraw.ini
@@ -110,6 +112,18 @@ tools/*.ps1        测试辅助：截图（PrintWindow）、按键/按钮消息�
 * **显示方式（Q141）**：模拟开始后窗口处于三种状态之一——窗口（有边框或 `border=false` 无边框）、无边框全屏（铺满所在显示器，分辨率不变）、真全屏（`ChangeDisplaySettingsEx` 把该显示器切到游戏分辨率 + `refresh_rate`，`CDS_FULLSCREEN`；失去焦点时恢复桌面模式并最小化，回来再切；Alt+Enter 回窗口时恢复；窗口销毁 / 进程退出时恢复）。每次切换都让呈现线程重建纹理并整幅上传（日志 `render: rebuild #n`），按新的客户区算视口。切换期间游戏看不到真实的 `WM_SIZE/WM_MOVE`（报告游戏分辨率、(0,0)）。热键用两个线程钩子：`WH_KEYBOARD`（在游戏 / 扩展自己的键盘处理之前拿走热键的按下和抬起）和 `WH_GETMESSAGE`（Alt 抬起改成 `WM_KEYUP`，免得 `DefWindowProc` 进系统菜单循环；无边框窗口的拖动/改尺寸区点击转成 `WM_NCLBUTTONDOWN`，因为客户区被游戏的子对话框盖着）。
 * **子窗口**：`window_attach` 去掉游戏窗口的 `WS_CLIPCHILDREN`（`window_detach` 时恢复）。YR 系游戏在客户区上盖着可见的 `#32770` 子对话框（简报 / 菜单），内容由游戏自己画进主表面；保留 `WS_CLIPCHILDREN` 时 GL 输出在子窗口下面被裁掉，QEC（`DDSCL_NORMAL`）整窗黑屏。
 * **最小化**：呈现线程暂停；窗口大小变化时按 `scale` 重新计算视口。
+
+### renderer=d3d9（Direct3D 9 呈现）
+
+给需要捕获 `IDirect3DDevice9` 的工具用（Quantum 的 `PresentHook` / `GPUEngine`：它改写 `IDirect3D9::CreateDevice` 和设备的 `EndScene` / `Present` / `Reset` 虚表槽）。游戏画面仍然来自 DirectDraw 主表面，只是最后一步不走 OpenGL：
+
+* **设备**：呈现线程启动时 `LoadLibraryA("d3d9.dll")` → `Direct3DCreate9` → `CreateDevice`（窗口所在显示器的适配器、HAL，`FPU_PRESERVE | NOWINDOWCHANGES | MULTITHREADED`，先硬件顶点处理后软件）。运行时加载，导入表不变；普通的 `Direct3DCreate9` / `CreateDevice`，所以挂在 d3d9.dll 虚表上的钩子都能看到这个设备。不建 GL 上下文。
+* **两遍绘制**：① 画面纹理 1:1 画进一个**游戏分辨率**的渲染目标（格式同后备缓冲），`EndScene` ——钩子在这里叠加时用的是游戏坐标，没有黑边、没有缩放；② 这个渲染目标按 `scale` 的视口画进客户区大小的后备缓冲（黑边、`linear`），`Present`。
+* **像素格式**：16 位 → `R5G6B5` 纹理直接拷行（驱动不支持时转成 `X8R8G8B8`）；32 位 → `X8R8G8B8` 直接拷；8 位 → 调色板查表成 `X8R8G8B8`。上传的是影子副本里变化的矩形，与 OpenGL 路径同一套脏矩形 / `pollprimary` / `framesync` / `maxfps` 逻辑。
+* **窗口 / 全屏**：设备始终是窗口模式（`Windowed=TRUE`）；无边框全屏、真全屏（`windowed=false`，仍由 `ChangeDisplaySettingsEx` 切分辨率）都与 OpenGL 一样是铺满显示器的窗口。客户区大小变化 → `Reset` 到新的后备缓冲尺寸。
+* **设备丢失**：`Present` 返回 `D3DERR_DEVICELOST`（锁屏、切分辨率）后每个 tick 调 `TestCooperativeLevel`，可以时先释放默认池的渲染目标再 `Reset`（画面纹理是 managed 池，不用重传）。`Reset` 失败或其他错误 → 重建设备并整幅重传；连续 3 次重建失败 → 退到 GDI。
+* **日志**：`d3d9: adapter …`、`d3d9: device created …`、`d3d9: first Present ok`、`d3d9: Reset #n (…)`、`d3d9: device lost …`，每 10 秒一行 `d3d9 10.0s: N Present calls …`；perf 行的上传方式是 `D3D9`。
+* **限制**：`pbo` / `fusedupload` / `verifytex` 是 OpenGL 专用，D3D9 下不起作用；没有独占全屏的 D3D9 交换链。
 
 ### 光标 / 坐标重映射（`hookmouse`）
 

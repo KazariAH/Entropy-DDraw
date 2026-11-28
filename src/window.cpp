@@ -1271,6 +1271,90 @@ static LRESULT CALLBACK msg_hook(int code, WPARAM w, LPARAM l)
     return CallNextHookEx(s_msgHook, code, w, l);
 }
 
+// Q180 showpaint (fixchilds + childpaint): a dialog of the game that becomes visible gets the picture that is on the
+// screen now, at once, on the game thread. With WS_CLIPCHILDREN kept, Windows shows a child window's own pixels -
+// what was last painted into that part of the window - and the render thread's childpaint comes only after its next
+// children tick (50 ms) and present. Until then the new dialog showed the previous one: the briefing on the first Esc
+// menu, the Esc menu when its options page opened, an old game frame under the retry box / score screen.
+// WM_WINDOWPOSCHANGING (SWP_SHOWWINDOW, not visible yet): the part of the game window it will cover is painted through
+// a DC of the game window, so the pixels are right before Windows shows them; WM_WINDOWPOSCHANGED: into the dialog
+// itself as well (its procedure may have moved it). The game then draws the dialog into the primary as before.
+static HHOOK s_showHook, s_showRetHook;
+static LONG s_showPaints;
+
+static bool showpaint_target(HWND c, RECT *r)   // r: the dialog in our client coordinates (its current place)
+{
+    HWND h = s_hwnd;
+    if (!h || !c || c == h || GetAncestor(c, GA_PARENT) != h || !(GetWindowLongA(c, GWL_STYLE) & WS_CHILD))
+        return false;
+    char cls[32] = "";
+    RECT cr;
+    if (!GetClassNameA(c, cls, sizeof(cls)) || !GetClientRect(c, &cr) ||
+        !child_paint_eligible(cls, cr.right, cr.bottom, GetWindowLongA(c, GWL_EXSTYLE)))
+        return false;
+    if (!GetWindowRect(c, r))
+        return false;
+    MapWindowPoints(NULL, h, (POINT *)r, 2);   // our own import: the real function
+    return true;
+}
+
+static void showpaint_log(const char *when, HWND c, const RECT &r, bool ok)
+{
+    if (InterlockedIncrement(&s_showPaints) > 20)
+        return;
+    char text[64] = "";
+    window_text(c, text, sizeof(text));
+    log_event("showpaint: %s %p \"%s\" (%ld,%ld)-(%ld,%ld): %s", when, c, text, r.left, r.top, r.right, r.bottom,
+              ok ? "picture on screen painted in" : "nothing shown yet");
+}
+
+static LRESULT CALLBACK show_hook(int code, WPARAM w, LPARAM l)
+{
+    const CWPSTRUCT *m = (const CWPSTRUCT *)l;
+    if (code == HC_ACTION && m && m->message == WM_WINDOWPOSCHANGING && m->lParam &&
+        (((const WINDOWPOS *)m->lParam)->flags & SWP_SHOWWINDOW) && !IsWindowVisible(m->hwnd)) {
+        RECT r;
+        if (showpaint_target(m->hwnd, &r)) {
+            const WINDOWPOS *wp = (const WINDOWPOS *)m->lParam;
+            if (!(wp->flags & SWP_NOMOVE))
+                OffsetRect(&r, wp->x - r.left, wp->y - r.top);
+            if (!(wp->flags & SWP_NOSIZE)) {
+                r.right = r.left + wp->cx;
+                r.bottom = r.top + wp->cy;
+            }
+            // a cache DC (the game window's own DC may be the render thread's GL / GDI DC), visible children left out
+            HDC dc = GetDCEx(s_hwnd, NULL, DCX_CACHE | DCX_CLIPCHILDREN | DCX_CLIPSIBLINGS);
+            if (dc) {
+                IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
+                bool ok = render_paint_now(dc, 0, 0);
+                ReleaseDC(s_hwnd, dc);
+                showpaint_log("before showing", m->hwnd, r, ok);
+            }
+        }
+    }
+    return CallNextHookEx(s_showHook, code, w, l);
+}
+
+static LRESULT CALLBACK show_ret_hook(int code, WPARAM w, LPARAM l)
+{
+    const CWPRETSTRUCT *m = (const CWPRETSTRUCT *)l;
+    if (code == HC_ACTION && m && m->message == WM_WINDOWPOSCHANGED && m->lParam &&
+        (((const WINDOWPOS *)m->lParam)->flags & SWP_SHOWWINDOW) && IsWindowVisible(m->hwnd)) {
+        RECT r;
+        if (showpaint_target(m->hwnd, &r)) {
+            HDC dc = GetDC(m->hwnd);
+            if (dc) {
+                POINT o = {0, 0};   // the client origin of the dialog, as window_child_targets places it
+                MapWindowPoints(m->hwnd, s_hwnd, &o, 1);
+                bool ok = render_paint_now(dc, o.x, o.y);
+                ReleaseDC(m->hwnd, dc);
+                showpaint_log("shown", m->hwnd, r, ok);
+            }
+        }
+    }
+    return CallNextHookEx(s_showRetHook, code, w, l);
+}
+
 void window_attach(HWND hwnd)
 {
     if (s_hwnd == hwnd)
@@ -1335,6 +1419,12 @@ void window_attach(HWND hwnd)
                   g_cfg.keyToggleFullscreen, g_cfg.keyUnlockCursor, g_cfg.keyScreenshot, g_cfg.keyNextMonitor,
                   s_msgHook ? "installed" : "FAILED");
     }
+    if (!s_showHook && g_cfg.fixChilds && g_cfg.childPaint && g_cfg.showPaint) {
+        s_showHook = SetWindowsHookExA(WH_CALLWNDPROC, show_hook, NULL, s_guiThread);
+        s_showRetHook = SetWindowsHookExA(WH_CALLWNDPROCRET, show_ret_hook, NULL, s_guiThread);
+        log_event("showpaint: dialogs being shown get the picture on screen at once (hooks %s / %s)",
+                  s_showHook ? "installed" : "FAILED", s_showRetHook ? "installed" : "FAILED");
+    }
     MonInfo m;
     monitor_of_window(hwnd, &m);
     char aw[128];
@@ -1360,6 +1450,11 @@ void window_detach()
         if (s_kbHook) UnhookWindowsHookEx(s_kbHook);
         s_kbHook = NULL;
         s_msgHook = NULL;
+    }
+    if (s_showHook || s_showRetHook) {
+        if (s_showHook) UnhookWindowsHookEx(s_showHook);
+        if (s_showRetHook) UnhookWindowsHookEx(s_showRetHook);
+        s_showHook = s_showRetHook = NULL;
     }
     s_hadClipChildren = false;
     s_hwnd = NULL;

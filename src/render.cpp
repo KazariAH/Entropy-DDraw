@@ -8,9 +8,11 @@
 // writes is presented once it is over. Without it (legacy): dirty rects plus a scan of the whole picture
 // against the shadow (pollprimary), under g_lock.
 // 16 bpp is uploaded as GL_UNSIGNED_SHORT_5_6_5 and 32 bpp as GL_BGRA straight from the shadow;
-// only 8 bpp goes through a palette lookup into an RGBA staging image.
+// only 8 bpp goes through a palette lookup into an RGBA staging image. renderer=d3d9 takes the same changed rects
+// from the shadow to a Direct3D 9 device instead (render_d3d9.cpp); no GL context is made then.
 #include "qdd.h"
 #include "frameplan.h"
+#include "render_d3d9.h"
 #include <GL/gl.h>
 #include <dwmapi.h>   // DWM_TIMING_INFO only, the function is resolved at run time
 #include <string.h>
@@ -769,6 +771,45 @@ static void children_paint(int cw, int ch, const RECT &vp, int bpp, int pitch, i
         log_event("fixchilds: picture painted into %d child window(s), first %p at (%d,%d) %dx%d", n, t[0].hwnd, t[0].x,
                   t[0].y, t[0].w, t[0].hh);
 }
+
+static volatile LONG s_presented;   // Q180: the shadow holds a picture that has been shown (set after the first present)
+
+// Q180, game thread (window.cpp, a dialog of the game is being shown): paints the picture that is on the screen now -
+// the shadow, from which the last present was uploaded - into dc, whose origin is at (ox, oy) of our client area.
+// A dialog that has just become visible shows whatever was last painted into that part of the window until the
+// render thread's next childpaint (up to a children tick + a present later): the previous dialog, the briefing,
+// a game frame from long ago. false = nothing shown yet / no picture (dc untouched).
+bool render_paint_now(HDC dc, int ox, int oy)
+{
+    HWND hwnd = s_hwnd;
+    if (!dc || !hwnd || !s_thread || !s_presented)
+        return false;
+    RECT cr;
+    if (!GetClientRect(hwnd, &cr) || cr.right <= 0 || cr.bottom <= 0)
+        return false;
+    // the render thread writes the shadow under g_lock (legacy) or g_pixLock (writewatch); same order as it takes them
+    EnterCriticalSection(&g_lock);
+    EnterCriticalSection(&g_pixLock);
+    bool ok = false;
+    DDraw *dd = g_dd;
+    Surface *p = dd ? dd->primary : NULL;
+    if (p && p->bits && s_shadow && s_shadowOf == p->bits && s_shadowSize == (size_t)p->pitch * p->h && s_imgW > 0 &&
+        s_imgH > 0) {
+        RECT vp;
+        if ((dd->coop & DDSCL_EXCLUSIVE) != 0 || dd->normalEmu)
+            compute_viewport(cr.right, cr.bottom, s_imgW, s_imgH, &vp);
+        else
+            SetRect(&vp, 0, 0, cr.right, cr.bottom);   // windowed: 1:1, as the render thread does
+        RECT area, v;
+        child_coords(cr.right, cr.bottom, vp, ox, oy, &area, &v);
+        picture_paint(dc, area, v, pic_src(p->bpp, p->pitch, p->w, p->h));
+        GdiFlush();
+        ok = true;
+    }
+    LeaveCriticalSection(&g_pixLock);
+    LeaveCriticalSection(&g_lock);
+    return ok;
+}
 // keyscreenshot: the picture at game resolution (no bars, no scaling) as RGBA, encoded by a worker thread
 struct ShotJob {
     DWORD *rgba;
@@ -851,18 +892,28 @@ static DWORD WINAPI render_thread(LPVOID)
         log_event("render: GetDC failed (%lu)", GetLastError());
         return 1;
     }
-    bool useGL = g_cfg.renderer != RENDERER_GDI;
+    // renderer=d3d9: a Direct3D 9 device on the window; when there is none, OpenGL / GDI as with renderer=auto
+    bool useD3D = g_cfg.renderer == RENDERER_D3D9;
+    if (useD3D) {
+        char why[200];
+        if (!d3d9_open(hwnd, why, sizeof(why))) {
+            log_event("render: renderer=d3d9: %s - falling back to OpenGL / GDI", why);
+            useD3D = false;
+        }
+    }
+    bool useGL = !useD3D && g_cfg.renderer != RENDERER_GDI;
     HGLRC rc = NULL;
     const char *glver = NULL, *ext = NULL;
     if (useGL) {
         char why[160];
         if (!gl_create(dc, &rc, why, sizeof(why))) {
-            if (g_cfg.renderer != RENDERER_AUTO) {
+            if (g_cfg.renderer == RENDERER_OPENGL) {
                 log_event("render: renderer=opengl: %s - nothing can be shown", why);
                 ReleaseDC(hwnd, dc);
                 return 1;
             }
-            log_event("render: renderer=auto: OpenGL not usable (%s) - falling back to GDI", why);
+            log_event("render: renderer=%s: OpenGL not usable (%s) - falling back to GDI",
+                      g_cfg.renderer == RENDERER_D3D9 ? "d3d9" : "auto", why);
             useGL = false;
         } else {
             glver = (const char *)glGetString(GL_VERSION);
@@ -870,9 +921,9 @@ static DWORD WINAPI render_thread(LPVOID)
             log_event("render: GL_VENDOR=%s | GL_RENDERER=%s | GL_VERSION=%s", (const char *)glGetString(GL_VENDOR), glren,
                       glver);
             // no display driver (remote desktop, basic display adapter): Windows' software GL 1.1 is slower than GDI
-            if (g_cfg.renderer == RENDERER_AUTO && glren && strcmp(glren, "GDI Generic") == 0) {
-                log_event("render: renderer=auto: OpenGL is the Microsoft software implementation (GDI Generic, no "
-                          "driver) - falling back to GDI");
+            if (g_cfg.renderer != RENDERER_OPENGL && glren && strcmp(glren, "GDI Generic") == 0) {
+                log_event("render: renderer=%s: OpenGL is the Microsoft software implementation (GDI Generic, no "
+                          "driver) - falling back to GDI", g_cfg.renderer == RENDERER_D3D9 ? "d3d9" : "auto");
                 wglMakeCurrent(NULL, NULL);
                 wglDeleteContext(rc);
                 rc = NULL;
@@ -881,10 +932,12 @@ static DWORD WINAPI render_thread(LPVOID)
             }
         }
     }
-    s_backend = useGL ? "OpenGL" : "GDI";
+    s_backend = useD3D ? "Direct3D9" : useGL ? "OpenGL" : "GDI";
     log_event("render: backend %s (renderer=%s)%s", s_backend,
-              g_cfg.renderer == RENDERER_AUTO ? "auto" : g_cfg.renderer == RENDERER_GDI ? "gdi" : "opengl",
-              useGL ? "" : " - StretchDIBits to the window DC, no OpenGL context");
+              g_cfg.renderer == RENDERER_AUTO ? "auto" : g_cfg.renderer == RENDERER_GDI ? "gdi"
+              : g_cfg.renderer == RENDERER_D3D9 ? "d3d9" : "opengl",
+              useD3D ? " - IDirect3DDevice9::Present, no OpenGL context"
+              : useGL ? "" : " - StretchDIBits to the window DC, no OpenGL context");
 
     int glMajor = glver ? atoi(glver) : 1, glMinor = 0;
     if (glver && strchr(glver, '.')) glMinor = atoi(strchr(glver, '.') + 1);
@@ -961,7 +1014,8 @@ static DWORD WINAPI render_thread(LPVOID)
     double firstPresent = 0;
     double lastChildPaint = 0;
     log_event("render: display refresh %lu Hz, vsync %s", hz,
-              !useGL ? "n/a (GDI)" : g_cfg.vsync ? "on (swap interval 1 + glFinish)" : "off");
+              useD3D ? (g_cfg.vsync ? "on (D3DPRESENT_INTERVAL_ONE)" : "off (D3DPRESENT_INTERVAL_IMMEDIATE)")
+              : !useGL ? "n/a (GDI)" : g_cfg.vsync ? "on (swap interval 1 + glFinish)" : "off");
 
     // Q149 writewatch state
     Settle settle;
@@ -1032,7 +1086,10 @@ static DWORD WINAPI render_thread(LPVOID)
         }
         // perf lines every 10 s; with perfab at every phase change, so each line covers one way only
         if (g_cfg.perfAB > 0 ? phase != abPhase : t0 - statStart >= 10000.0) {
-            stats_flush(st, (t0 - statStart) / 1000.0, !useGL ? "GDI" : havePbo ? "PBO" : "sync", period, statMode);
+            stats_flush(st, (t0 - statStart) / 1000.0, useD3D ? "D3D9" : !useGL ? "GDI" : havePbo ? "PBO" : "sync", period,
+                        statMode);
+            if (useD3D)
+                d3d9_report((t0 - statStart) / 1000.0);
             statStart = t0;
             if (g_cfg.perfAB > 0 && phase != abPhase)
                 log_event("perfab: phase %d - %s for %d s (rendercluster moves so far %ld)", phase, mode, g_cfg.perfAB,
@@ -1403,7 +1460,16 @@ static DWORD WINAPI render_thread(LPVOID)
             continue;
 
         double tu0 = qpc_ms();
-        if (!useGL && haveImage && (realloc || !texValid)) {
+        bool d3dFallback = false;
+        if (useD3D && haveImage && s_shadow) {
+            if (realloc || !texValid) {
+                texValid = d3d9_image(s_imgW, s_imgH, bpp);
+                d3dFallback = !texValid;
+            }
+            if (changed && texValid)
+                st.upBytes += d3d9_upload(s_shadow, pitch, bpp, s_lut8, rects, nRects, s_imgX, s_imgY);
+        }
+        if (!useGL && !useD3D && haveImage && (realloc || !texValid)) {
             texValid = true;
             log_event("render: image %dx%d at (%d,%d) %dbpp (GDI: no texture)", s_imgW, s_imgH, s_imgX, s_imgY, bpp);
         }
@@ -1610,7 +1676,12 @@ static DWORD WINAPI render_thread(LPVOID)
             compute_viewport(cw, ch, s_imgW, s_imgH, &vp);
         int vw = vp.right - vp.left, vh = vp.bottom - vp.top;
 
-        if (!useGL) {
+        int d3dr = D3D9_OK;
+        if (useD3D) {
+            bool img = haveImage && texValid && s_imgW > 0 && s_imgH > 0;
+            d3dr = d3dFallback ? D3D9_FAIL
+                               : d3d9_draw(cw, ch, vp, img, img && g_cfg.linear && (vw % s_imgW || vh % s_imgH));
+        } else if (!useGL) {
             if (haveImage && texValid && s_shadow) {
                 gdi_present(dc, cw, ch, vp, bpp, pitch, primW, primH);
             } else {
@@ -1652,6 +1723,18 @@ static DWORD WINAPI render_thread(LPVOID)
             SwapBuffers(dc);
             if (g_cfg.vsync)
                 glFinish();   // wait until the swap has really happened, so the present ends at the blank
+        } else if (useD3D && d3dr == D3D9_OK) {
+            d3dr = d3d9_present();
+        }
+        if (useD3D && d3dr == D3D9_REUPLOAD) {
+            render_rebuild("Direct3D 9 device re-created");   // new picture texture, filled from scratch next tick
+        } else if (useD3D && d3dr == D3D9_FAIL) {
+            log_event("render: Direct3D 9 is not usable any more - falling back to GDI");
+            d3d9_close();
+            useD3D = false;
+            s_backend = "GDI";
+            texValid = false;
+            render_rebuild("Direct3D 9 -> GDI");
         }
         double t3 = qpc_ms();
         if (dwmTiming) {
@@ -1674,6 +1757,8 @@ static DWORD WINAPI render_thread(LPVOID)
         if (lastPresent > 0)
             interval_add(st, t3 - lastPresent, period);
         lastPresent = t3;
+        if (haveImage && texValid && s_shadow && !s_presented)
+            InterlockedExchange(&s_presented, 1);
         jr(J_PRESENT, changed, forced, nRects);
         if (firstPresent == 0)
             firstPresent = t3;
@@ -1696,6 +1781,8 @@ static DWORD WINAPI render_thread(LPVOID)
         log_frame((up.right - up.left) * (up.bottom - up.top));
     }
 
+    if (useD3D)
+        d3d9_close();
     if (useGL) {
         if (havePbo || pbo[0]) {
             if (glDeleteBuffers_) glDeleteBuffers_(PBO_COUNT, pbo);

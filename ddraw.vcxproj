@@ -59,6 +59,7 @@
     <ClCompile Include="src\surface.cpp" />
     <ClCompile Include="src\palclip.cpp" />
     <ClCompile Include="src\render.cpp" />
+    <ClCompile Include="src\render_d3d9.cpp" />
     <ClCompile Include="src\window.cpp" />
     <ClCompile Include="src\log.cpp" />
     <ClCompile Include="src\config.cpp" />
@@ -74,6 +75,7 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\qdd.h" />
+    <ClInclude Include="src\render_d3d9.h" />
     <ClInclude Include="src\childwin.h" />
     <ClInclude Include="src\frameplan.h" />
     <ClInclude Include="src\journal.h" />

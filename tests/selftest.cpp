@@ -37,6 +37,24 @@ static IDirectDrawSurface *make_surface(IDirectDraw *dd, int w, int h, int bpp)
     return s;
 }
 
+// ddraw.log next to the DLL (written when the last DirectDraw object went away); empty if there is none
+static const char *read_log(HMODULE m)
+{
+    char logPath[MAX_PATH];
+    GetModuleFileNameA(m, logPath, MAX_PATH);
+    char *sl = strrchr(logPath, '\\');
+    if (sl) strcpy_s(sl + 1, MAX_PATH - (sl + 1 - logPath), "ddraw.log");
+    static char text[1 << 20];
+    FILE *f = NULL;
+    size_t logLen = 0;
+    if (fopen_s(&f, logPath, "rb") == 0 && f) {
+        logLen = fread(text, 1, sizeof(text) - 1, f);
+        fclose(f);
+    }
+    text[logLen] = 0;
+    return text;
+}
+
 static BYTE *lock(IDirectDrawSurface *s, LONG *pitch)
 {
     DDSURFACEDESC d;
@@ -46,6 +64,18 @@ static BYTE *lock(IDirectDrawSurface *s, LONG *pitch)
         return NULL;
     *pitch = d.lPitch;
     return (BYTE *)d.lpSurface;
+}
+
+// Q180 showpaint test: a child "dialog" like the game's - erases nothing, paints nothing itself
+static LRESULT CALLBACK quiet_dialog_proc(HWND h, UINT msg, WPARAM w, LPARAM l)
+{
+    if (msg == WM_ERASEBKGND)
+        return 1;
+    if (msg == WM_PAINT) {
+        ValidateRect(h, NULL);
+        return 0;
+    }
+    return DefWindowProcA(h, msg, w, l);
 }
 
 int main(int argc, char **argv)
@@ -479,21 +509,105 @@ int main(int argc, char **argv)
     b->Release();
     c->Release();
     dd->Release();
+    // renderer=d3d9 (fourth run of build.ps1 -Test, QDD_D3D9=1 and renderer=d3d9 in the ini): a DirectDraw object of
+    // its own (the render thread stops with the last one), the window shown so the render thread presents through its
+    // Direct3D 9 device, then resized (back buffer Reset); checked in ddraw.log below
+    bool d3d9Run = GetEnvironmentVariableA("QDD_D3D9", NULL, 0) > 0;
+    if (d3d9Run) {
+        IDirectDraw *dd3 = NULL;
+        CHECK(create(NULL, &dd3, NULL) == DD_OK && dd3);
+        if (dd3) {
+            CHECK(dd3->SetCooperativeLevel(wnd, DDSCL_NORMAL) == DD_OK);
+            DDSURFACEDESC sd3;
+            memset(&sd3, 0, sizeof(sd3));
+            sd3.dwSize = sizeof(sd3);
+            sd3.dwFlags = DDSD_CAPS;
+            sd3.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE;
+            IDirectDrawSurface *p3 = NULL;
+            CHECK(dd3->CreateSurface(&sd3, &p3, NULL) == DD_OK && p3);
+            ShowWindow(wnd, SW_SHOWNOACTIVATE);
+            if (p3) {
+                fx.dwFillColor = 0xF800;
+                CHECK(p3->Blt(NULL, NULL, NULL, DDBLT_COLORFILL, &fx) == DD_OK);
+            }
+            Sleep(400);
+            // the game's own SetWindowPos is ignored (import hooked): the real one, as when the user resizes the window
+            typedef BOOL(WINAPI * PFN_SetWindowPos)(HWND, HWND, int, int, int, int, UINT);
+            PFN_SetWindowPos swp = (PFN_SetWindowPos)GetProcAddress(GetModuleHandleA("user32.dll"), "SetWindowPos");
+            CHECK(swp && swp(wnd, NULL, 0, 0, 400, 300, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
+            Sleep(400);
+            if (p3) p3->Release();
+            dd3->Release();   // render thread stopped, ddraw.log written
+        }
+    }
+    // Q180 showpaint (first run, defaults fixchilds=1 childpaint=1 showpaint=1): a child "dialog" that paints nothing
+    // itself shows the picture on screen the moment ShowWindow returns - before any render tick could paint it
+    bool showRun = !d3d9Run && GetEnvironmentVariableA("QDD_FLIPCLEAR", NULL, 0) == 0 &&
+                   GetEnvironmentVariableA("QDD_GUARD", NULL, 0) == 0;
+    if (showRun) {
+        // a window of its own: the objects above were attached to wnd one after the other
+        HWND sw = CreateWindowA("STATIC", "qdd showpaint", WS_OVERLAPPEDWINDOW, 0, 0, 320, 240, NULL, NULL, NULL, NULL);
+        IDirectDraw *dd4 = NULL;
+        CHECK(create(NULL, &dd4, NULL) == DD_OK && dd4);
+        if (dd4) {
+            CHECK(dd4->SetCooperativeLevel(sw, DDSCL_NORMAL) == DD_OK);
+            DDSURFACEDESC sd4;
+            memset(&sd4, 0, sizeof(sd4));
+            sd4.dwSize = sizeof(sd4);
+            sd4.dwFlags = DDSD_CAPS;
+            sd4.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE;
+            IDirectDrawSurface *p4 = NULL;
+            CHECK(dd4->CreateSurface(&sd4, &p4, NULL) == DD_OK && p4);
+            ShowWindow(sw, SW_SHOWNOACTIVATE);
+            if (p4) {
+                fx.dwFillColor = 0x07E0;   // green: the picture on screen
+                CHECK(p4->Blt(NULL, NULL, NULL, DDBLT_COLORFILL, &fx) == DD_OK);
+            }
+            Sleep(300);   // presented
+            WNDCLASSA wc;
+            memset(&wc, 0, sizeof(wc));
+            wc.lpfnWndProc = quiet_dialog_proc;
+            wc.hInstance = GetModuleHandleA(NULL);
+            wc.lpszClassName = "qdd showpaint dialog";
+            RegisterClassA(&wc);
+            RECT cr;
+            GetClientRect(sw, &cr);
+            // the stale pixels: a first dialog painted red by hand, then destroyed
+            HWND stale = CreateWindowA(wc.lpszClassName, "", WS_CHILD, 0, 0, cr.right, cr.bottom, sw, NULL, NULL, NULL);
+            HWND dlg = NULL;
+            if (stale) {
+                // the game window's own SetWindowPos import is hooked: the real one (only the show matters here)
+                ShowWindow(stale, SW_SHOWNA);
+                HDC sdc = GetDC(stale);
+                RECT all = {0, 0, cr.right, cr.bottom};
+                HBRUSH red = CreateSolidBrush(RGB(255, 0, 0));
+                FillRect(sdc, &all, red);
+                DeleteObject(red);
+                ReleaseDC(stale, sdc);
+                DestroyWindow(stale);
+                dlg = CreateWindowA(wc.lpszClassName, "", WS_CHILD, 0, 0, cr.right, cr.bottom, sw, NULL, NULL, NULL);
+            }
+            CHECK(dlg != NULL);
+            if (dlg) {
+                ShowWindow(dlg, SW_SHOWNA);   // no message pumped, no Sleep: only the hook can have painted it
+                HDC ddc = GetDC(dlg);
+                COLORREF px = GetPixel(ddc, cr.right / 2, cr.bottom / 2);
+                ReleaseDC(dlg, ddc);
+                printf("  showpaint: new dialog shows 0x%06lX right after ShowWindow (green 0x00FF00 expected)\n",
+                       (unsigned long)px);
+                CHECK(GetRValue(px) < 0x20 && GetGValue(px) > 0xE0 && GetBValue(px) < 0x20);
+                DestroyWindow(dlg);
+            }
+            UnregisterClassA(wc.lpszClassName, wc.hInstance);
+            if (p4) p4->Release();
+            dd4->Release();
+        }
+        DestroyWindow(sw);
+    }
     DestroyWindow(wnd);
     if (GetEnvironmentVariableA("QDD_GUARD", NULL, 0) > 0) {
-        // the alarm lines are in ddraw.log (written when the last DirectDraw object went away)
-        char logPath[MAX_PATH];
-        GetModuleFileNameA(m, logPath, MAX_PATH);
-        char *sl = strrchr(logPath, '\\');
-        if (sl) strcpy_s(sl + 1, MAX_PATH - (sl + 1 - logPath), "ddraw.log");
-        static char text[1 << 20];
-        FILE *f = NULL;
-        size_t logLen = 0;
-        if (fopen_s(&f, logPath, "rb") == 0 && f) {
-            logLen = fread(text, 1, sizeof(text) - 1, f);
-            fclose(f);
-        }
-        text[logLen] = 0;
+        // the alarm lines are in ddraw.log
+        const char *text = read_log(m);
         int alarms = 0;
         for (const char *t = text; (t = strstr(t, "guard_lines ALARM")) != NULL; t++) alarms++;
         printf("  ddraw.log: %d guard_lines alarm line(s)\n", alarms);
@@ -502,6 +616,17 @@ int main(int argc, char **argv)
         CHECK(strstr(text, "pixels in write-watched memory") && strstr(text, "GDI draws into a copy") &&
               !strstr(text, "GetWriteWatch failed") && !strstr(text, "VirtualAlloc(MEM_WRITE_WATCH") &&
               !strstr(text, "writewatch: self-check failed"));
+    }
+    if (d3d9Run) {
+        // a device was made, presented, reset for the new client size and released when the render thread stopped
+        const char *text = read_log(m);
+        bool made = strstr(text, "render: backend Direct3D9") && strstr(text, "d3d9: device created");
+        printf("  renderer=d3d9: %s\n", made ? "Direct3D 9 device" : "NO Direct3D 9 device (see ddraw.log)");
+        CHECK(made);
+        CHECK(strstr(text, "d3d9: first Present ok") != NULL);
+        CHECK(strstr(text, "d3d9: Reset #1 (client size)") != NULL);
+        CHECK(strstr(text, "d3d9: device released") != NULL);
+        CHECK(!strstr(text, "falling back") && !strstr(text, "re-creating the device"));
     }
     printf("selftest: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;

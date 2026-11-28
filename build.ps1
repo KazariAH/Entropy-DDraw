@@ -73,6 +73,11 @@ if ($Test) {
     $env:QDD_GUARD = '1'
     try { & $exe (Join-Path $root 'build\ddraw.dll') } finally { Remove-Item Env:QDD_GUARD; Remove-Item $ini -Force }
     if ($LASTEXITCODE -ne 0) { throw 'selftest (guard_lines=true) failed' }
+    # fourth pass: renderer=d3d9 - a Direct3D 9 device presents the (briefly shown) window, a resize resets it
+    Set-Content $ini "[ddraw]`r`nrenderer=d3d9`r`nlog=true" -Encoding ascii
+    $env:QDD_D3D9 = '1'
+    try { & $exe (Join-Path $root 'build\ddraw.dll') } finally { Remove-Item Env:QDD_D3D9; Remove-Item $ini -Force }
+    if ($LASTEXITCODE -ne 0) { throw 'selftest (renderer=d3d9) failed' }
 }
 
 if ($Deploy) {

@@ -80,6 +80,7 @@ void config_load(HMODULE self)
         g_cfg.fixChilds = !f[0] ? 1 : (f[0] >= '0' && f[0] <= '9') ? (strtol(f, NULL, 0) != 0) : read_bool(ini, "fixchilds", true);
     }
     g_cfg.childPaint = read_bool(ini, "childpaint", true);
+    g_cfg.showPaint = read_bool(ini, "showpaint", true);   // Q180
     g_cfg.childRepaint = read_int(ini, "childrepaint", 0);
     g_cfg.lockCursor = read_int(ini, "lockcursor", 1);
     g_cfg.keepClipChildren = read_bool(ini, "keepclipchildren", true);
@@ -156,6 +157,7 @@ void config_load(HMODULE self)
     GetPrivateProfileStringA("ddraw", "renderer", "auto", v, sizeof(v), ini);
     if (_stricmp(v, "gdi") == 0) g_cfg.renderer = RENDERER_GDI;
     else if (_strnicmp(v, "opengl", 6) == 0 || _stricmp(v, "gl") == 0) g_cfg.renderer = RENDERER_OPENGL;
+    else if (_stricmp(v, "d3d9") == 0 || _stricmp(v, "direct3d9") == 0) g_cfg.renderer = RENDERER_D3D9;
     else g_cfg.renderer = RENDERER_AUTO;
 
     // crashdump: false / 0 = off, true / 1 / normal = stacks, data segments, handles and the memory the

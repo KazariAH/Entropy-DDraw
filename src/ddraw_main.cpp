@@ -745,10 +745,10 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
                   g_cfg.border, g_cfg.fullscreen, g_cfg.refreshRate, g_cfg.keyToggleFullscreen, g_cfg.keyUnlockCursor,
                   g_cfg.saveSettings, g_cfg.adjMouse, g_cfg.centerCursorFix, g_cfg.mouseProbe);
         log_event("config: letterboxoffset=%d fix_alt_key_stuck=%d fix_not_responding=%d game_handles_close=%d "
-                  "flipclear=%d fixchilds=%d childpaint=%d childrepaint=%d keepclipchildren=%d lockcursor=%d",
+                  "flipclear=%d fixchilds=%d childpaint=%d showpaint=%d childrepaint=%d keepclipchildren=%d lockcursor=%d",
                   g_cfg.letterboxOffset, g_cfg.fixAltKeyStuck, g_cfg.fixNotResponding, g_cfg.gameHandlesClose,
-                  g_cfg.flipClear, g_cfg.fixChilds, g_cfg.childPaint, g_cfg.childRepaint, g_cfg.keepClipChildren, g_cfg.lockCursor);
-        static const char *const rendererNames[] = {"auto", "opengl", "gdi"}, *const dumpNames[] = {"false", "true", "full"};
+                  g_cfg.flipClear, g_cfg.fixChilds, g_cfg.childPaint, g_cfg.showPaint, g_cfg.childRepaint, g_cfg.keepClipChildren, g_cfg.lockCursor);
+        static const char *const rendererNames[] = {"auto", "opengl", "gdi", "d3d9"}, *const dumpNames[] = {"false", "true", "full"};
         log_event("config: renderer=%s forceglfail=%d crashdump=%s crashtest=%d center_window=%d remove_menu=%d "
                   "keyscreenshot=0x%02X",
                   rendererNames[g_cfg.renderer], g_cfg.forceGlFail, dumpNames[g_cfg.crashDump], g_cfg.crashTest,
