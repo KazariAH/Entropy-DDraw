@@ -187,7 +187,30 @@ static int cursor_counter()
 // the owner's repro) QEC draws no pointer of its own at all, so a game that had hidden the system pointer (a mission,
 // count -2) left nothing visible over its window: then the system pointer is shown whatever the count says.
 // why: counter, frames and the rule that decided, for the log; kind: which rule (CW_*), for the transition log.
-enum { CW_LEFT = 0, CW_COUNT, CW_INACTIVE, CW_FRAMES, CW_HOLD };
+enum { CW_LEFT = 0, CW_COUNT, CW_INACTIVE, CW_FRAMES, CW_HOLD, CW_DIALOG };
+
+static bool has_visible_dialog(HWND h)
+{
+    if (!h)
+        return false;
+    for (HWND c = GetWindow(h, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT)) {
+        if (!IsWindow(c) || !IsWindowVisible(c))
+            continue;
+        char cls[16] = "";
+        RECT cr;
+        if (GetClassNameA(c, cls, sizeof(cls)) && strcmp(cls, "#32770") == 0 &&
+            GetClientRect(c, &cr) && cr.right > 1 && cr.bottom > 1 &&
+            !(GetWindowLongA(c, GWL_EXSTYLE) & WS_EX_TRANSPARENT))
+            return true;
+    }
+    return false;
+}
+
+static HCURSOR cursor_shape(HWND h)
+{
+    HCURSOR cls = h ? (HCURSOR)GetClassLongPtrA(h, GCLP_HCURSOR) : NULL;
+    return cls ? cls : LoadCursorA(NULL, (LPCSTR)IDC_ARROW);
+}
 
 // the foreground window's program when it is not ours ("Notepad.exe pid 123"); false = ours (the game, its dialogs) or none
 static bool foreign_foreground(char *name, int n)
@@ -216,7 +239,7 @@ static bool foreign_foreground(char *name, int n)
     return true;
 }
 
-static bool cursor_wanted(char *why, int n, int *kind = NULL)
+static bool cursor_wanted(char *why, int n, int *kind = NULL, bool advanceHold = true)
 {
     double age = render_frame_age_ms();
     char frames[48];
@@ -235,13 +258,23 @@ static bool cursor_wanted(char *why, int n, int *kind = NULL)
         if (kind) *kind = CW_INACTIVE;
         return true;
     }
-    POINT hp;
-    if (s_cursorHold.on && GetCursorPos(&hp) && cursor_hold_step(&s_cursorHold, hp.x, hp.y)) {
-        _snprintf_s(why, n, _TRUNCATE, "rule: focus regained, the pointer has not moved since - the system pointer is shown "
-                    "until it moves (the game redraws its own then); its ShowCursor count %ld%s", intent,
-                    tracked ? "" : " (not tracked)");
-        if (kind) *kind = CW_HOLD;
+    if (has_visible_dialog(s_hwnd)) {
+        _snprintf_s(why, n, _TRUNCATE, "rule: a #32770 dialog (Esc / briefing / menu) is visible - the system pointer is "
+                    "shown; its ShowCursor count %ld%s", intent, tracked ? "" : " (not tracked)");
+        if (kind) *kind = CW_DIALOG;
         return true;
+    }
+    POINT hp;
+    if (s_cursorHold.on && GetCursorPos(&hp)) {
+        bool held = advanceHold ? cursor_hold_step(&s_cursorHold, hp.x, hp.y)
+                                : (hp.x == s_cursorHold.x && hp.y == s_cursorHold.y);
+        if (held) {
+            _snprintf_s(why, n, _TRUNCATE, "rule: focus regained, the pointer has not moved since - the system pointer is shown "
+                        "until it moves (the game redraws its own then); its ShowCursor count %ld%s", intent,
+                        tracked ? "" : " (not tracked)");
+            if (kind) *kind = CW_HOLD;
+            return true;
+        }
     }
     if (tracked) {
         bool want = intent >= 0;
@@ -290,11 +323,11 @@ static bool cursor_keep(HWND h, bool setShape)
     HCURSOR shape = cls ? cls : LoadCursorA(NULL, (LPCSTR)IDC_ARROW);
     // Q194: a counter of 0 is not enough - the game also calls SetCursor(NULL) when it switches to the pointer it draws
     // into the picture, and it does not always set a shape again when it comes back to the menus. The system pointer then
-    // has no shape (CURSOR_SHOWING clear / hCursor NULL) while its display counter says "shown", so nothing is drawn until
-    // some later WM_SETCURSOR happens to set one (the owner: the pointer came back only after closing the Esc panel).
+    // has no shape (CURSOR_SHOWING clear / hCursor NULL / thread GetCursor NULL) while its display counter says "shown",
+    // so nothing is drawn until some later WM_SETCURSOR happens to set one.
     CURSORINFO ci;
     ci.cbSize = sizeof(ci);
-    bool noShape = !GetCursorInfo(&ci) || ci.hCursor == NULL || (ci.flags & CURSOR_SHOWING) == 0;
+    bool noShape = GetCursor() == NULL || !GetCursorInfo(&ci) || ci.hCursor == NULL || (ci.flags & CURSOR_SHOWING) == 0;
     HCURSOR was = NULL;
     if (setShape || raised || noShape)
         was = SetCursor(shape);
@@ -308,19 +341,6 @@ static bool cursor_keep(HWND h, bool setShape)
                   "to %s %p", before, before < 0 ? " (below 0)" : "", was ? "a cursor was set" : "no cursor was set (NULL)",
                   raised, s_cursorRaised, cls ? "the class cursor" : "the arrow", shape);
     return setShape;
-}
-
-static bool pointer_in_client(HWND h)
-{
-    POINT p;
-    RECT c;
-    if (!GetCursorPos(&p) || !GetClientRect(h, &c))
-        return false;
-    HWND under = WindowFromPoint(p);
-    if (!under || (under != h && !IsChild(h, under)))
-        return false;
-    ScreenToClient(h, &p);
-    return PtInRect(&c, p) != 0;
 }
 
 static void release_stuck_keys(const char *why);
@@ -406,7 +426,7 @@ static LRESULT CALLBACK sub_proc(HWND h, UINT m, WPARAM w, LPARAM l)
                   GetCurrentThreadId());
     }
     if (s_cursorCheckDue && InterlockedExchange(&s_cursorCheckDue, 0))
-        cursor_keep(h, false);
+        cursor_keep(h, true);
     if (m == WM_SETCURSOR) {
         if (g_cfg.cursorProbe) {
             InterlockedIncrement(&s_cpMsg);
@@ -446,6 +466,8 @@ static LRESULT CALLBACK sub_proc(HWND h, UINT m, WPARAM w, LPARAM l)
     if (g_cfg.fixChilds && s_childrenVisible &&
         (m == WM_MOVE || m == WM_SIZE || (m == WM_ACTIVATE && LOWORD(w) != WA_INACTIVE)))
         repaint_children(h);   // dialogs up: they paint again too
+    if (g_cfg.keepCursor && m == WM_ACTIVATE && LOWORD(w) != WA_INACTIVE)
+        cursor_keep(h, true);
     // noactivateapp (default true, Q147): outside a real display mode the game is never told that another
     // APPLICATION took the focus - YR pauses its game loop on deactivation, which stops a multiplayer client while
     // another window is in front. Focus moves inside the game (main window <-> its own dialogs) are passed on
@@ -646,7 +668,7 @@ static LRESULT CALLBACK sub_proc(HWND h, UINT m, WPARAM w, LPARAM l)
                 cursor_hold_clear(&s_cursorHold);
             log_event("cursor: game window %s (counter %d, ours outstanding %ld)", w ? "active again" : "inactive - another program has the focus",
                       cursor_counter(), s_cursorRaised);
-            cursor_keep(h, w && pointer_in_client(h));
+            cursor_keep(h, w != 0);
         }
         if (!w) {
             release_stuck_buttons("focus lost");
@@ -1027,7 +1049,8 @@ void window_cursor_tick()
         HWND under = WindowFromPoint(p);
         if (!under || GetAncestor(under, GA_ROOT) != h || s_cursorCheckDue)
             return;
-        bool showing = (k.flags & CURSOR_SHOWING) != 0 && k.hCursor != NULL, want = cursor_wanted(why, sizeof(why));
+        bool showing = (k.flags & CURSOR_SHOWING) != 0 && k.hCursor != NULL;
+        bool want = cursor_wanted(why, sizeof(why), NULL, false);
         // hidden but wanted: show it; showing with raises of ours but not wanted (focus back in a mission): give them back
         if ((!showing && want) || (showing && !want && s_cursorRaised > 0)) {
             InterlockedExchange(&s_cursorCheckDue, 1);   // done on the game thread (the counter is the game thread's)
@@ -1237,6 +1260,8 @@ bool window_hang_check(char *why, int cap)
 
 static LRESULT CALLBACK msg_hook(int code, WPARAM w, LPARAM l)
 {
+    if (code == HC_ACTION && s_hwnd && s_cursorCheckDue && InterlockedExchange(&s_cursorCheckDue, 0))
+        cursor_keep(s_hwnd, true);
     if (code == HC_ACTION && w == PM_REMOVE && l)
         jr(J_HOOKMSG, (ULONG_PTR)((MSG *)l)->hwnd, ((MSG *)l)->message, ((MSG *)l)->wParam);
     if (code == HC_ACTION && w == PM_REMOVE)
@@ -2606,25 +2631,51 @@ static PFN_SetClassLongA r_SetClassLongA;
 
 static int WINAPI h_ShowCursor(BOOL show)
 {
-    int r = r_ShowCursor(show);
-    InterlockedExchangeAdd(&s_gameShowDelta, show ? 1 : -1);   // keepcursor: what the game itself wants
+    bool gameThread = s_guiThread != 0 && GetCurrentThreadId() == s_guiThread;
+    int r;
+    if (gameThread && s_cursorRaised > 0) {
+        // Keep our temporary raises transparent to the game's ShowCursor loops (e.g. while (ShowCursor(TRUE) < 0)):
+        // real_counter - s_cursorRaised always equals the game's logical counter, preventing drift on focus switches.
+        if (show) {
+            s_cursorRaised--;
+            InterlockedExchangeAdd(&s_gameShowDelta, 1);
+            r = cursor_counter() - s_cursorRaised;
+        } else if (s_cursorRaised < 64) {
+            s_cursorRaised++;
+            InterlockedExchangeAdd(&s_gameShowDelta, -1);
+            r = cursor_counter() - s_cursorRaised;
+        } else {
+            r = r_ShowCursor(FALSE) - s_cursorRaised;
+            InterlockedExchangeAdd(&s_gameShowDelta, -1);
+        }
+    } else {
+        r = r_ShowCursor(show);
+        InterlockedExchangeAdd(&s_gameShowDelta, show ? 1 : -1);   // keepcursor: what the game itself wants
+        if (gameThread)
+            r -= s_cursorRaised;
+    }
     LONG n = InterlockedIncrement(&s_cpShow);
     InterlockedExchange(&s_cpCounter, r);
     if (g_cfg.cursorProbe && n <= 40) {
         char mod[96];
         caller_module(_ReturnAddress(), mod, sizeof(mod));
-        log_event("cursorprobe: ShowCursor(%s) -> counter %d (thread %lu) from %s", show ? "TRUE" : "FALSE", r,
-                  GetCurrentThreadId(), mod);
+        log_event("cursorprobe: ShowCursor(%s) -> counter %d (thread %lu, ours %ld) from %s", show ? "TRUE" : "FALSE", r,
+                  GetCurrentThreadId(), s_cursorRaised, mod);
     }
     return r;
 }
 
 static HCURSOR WINAPI h_SetCursor(HCURSOR c)
 {
+    if (g_cfg.keepCursor && !c && s_hwnd && s_guiThread != 0 && GetCurrentThreadId() == s_guiThread) {
+        char why[300];
+        if (cursor_wanted(why, sizeof(why), NULL, false))
+            c = cursor_shape(s_hwnd);
+    }
     HCURSOR old = r_SetCursor(c);
     LONG n = InterlockedIncrement(&s_cpSet);
     if (!c) InterlockedIncrement(&s_cpSetNull);
-    if (n <= 40) {
+    if (g_cfg.cursorProbe && n <= 40) {
         char mod[96];
         caller_module(_ReturnAddress(), mod, sizeof(mod));
         log_event("cursorprobe: SetCursor(%p) (was %p, thread %lu) from %s", c, old, GetCurrentThreadId(), mod);
@@ -2902,18 +2953,15 @@ void hooks_install()
         };
         for (const HookEntry &e : m) user[nUser++] = e;
     }
-    if (g_cfg.keepCursor || g_cfg.cursorProbe) {   // keepcursor: the game's own ShowCursor calls are counted
+    if (g_cfg.keepCursor || g_cfg.cursorProbe) {   // keepcursor: the game's own ShowCursor / SetCursor calls are tracked
         r_ShowCursor = (PFN_ShowCursor)GetProcAddress(u32, "ShowCursor");
+        r_SetCursor = (PFN_SetCursor)GetProcAddress(u32, "SetCursor");
         user[nUser++] = {(void **)&r_ShowCursor, (void *)h_ShowCursor};
+        user[nUser++] = {(void **)&r_SetCursor, (void *)h_SetCursor};
     }
     if (g_cfg.cursorProbe) {
-        r_SetCursor = (PFN_SetCursor)GetProcAddress(u32, "SetCursor");
         r_SetClassLongA = (PFN_SetClassLongA)GetProcAddress(u32, "SetClassLongA");
-        const HookEntry c[] = {
-            {(void **)&r_SetCursor, (void *)h_SetCursor},
-            {(void **)&r_SetClassLongA, (void *)h_SetClassLongA},
-        };
-        for (const HookEntry &e : c) user[nUser++] = e;
+        user[nUser++] = {(void **)&r_SetClassLongA, (void *)h_SetClassLongA};
     }
     if (g_cfg.trace) {
         r_GetDC = (PFN_GetDC)GetProcAddress(u32, "GetDC");
