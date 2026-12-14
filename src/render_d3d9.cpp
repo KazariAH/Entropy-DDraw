@@ -10,6 +10,7 @@
 // monitor. A mode switch or the lock screen loses the device; it is reset on a later tick (the picture texture is
 // managed and survives that), the game-sized target (default pool) is released before and made again after.
 #include "render_d3d9.h"
+#include "gpu_bridge.h"
 #include <d3d9.h>
 #include <string.h>
 #include <stdio.h>
@@ -38,6 +39,7 @@ static D3DFORMAT s_picFmt;
 static int s_imgW, s_imgH, s_texW, s_texH;
 static IDirect3DTexture9 *s_rt;
 static IDirect3DSurface9 *s_rtSurf;
+static IDirect3DSurface9 *s_rtDepth;
 static int s_rtW, s_rtH;
 // counters for the log
 static long s_presents, s_presentsTotal, s_lostN, s_resets, s_recreates, s_failRun;
@@ -65,8 +67,10 @@ static int tex_size(int v)
 
 static void rt_release()
 {
+    if (s_rtDepth) s_rtDepth->Release();
     if (s_rtSurf) s_rtSurf->Release();
     if (s_rt) s_rt->Release();
+    s_rtDepth = NULL;
     s_rtSurf = NULL;
     s_rt = NULL;
 }
@@ -93,12 +97,19 @@ static bool rt_create()
         rt_release();
         return false;
     }
+    // Optional 1:1 hardware depth-stencil surface for Pass 1 GPU world rendering (D24S8 fallback D16)
+    if (FAILED(s_dev->CreateDepthStencilSurface(s_rtW, s_rtH, D3DFMT_D24S8, D3DMULTISAMPLE_NONE, 0, TRUE, &s_rtDepth, NULL))) {
+        s_rtDepth = NULL;
+        if (FAILED(s_dev->CreateDepthStencilSurface(s_rtW, s_rtH, D3DFMT_D16, D3DMULTISAMPLE_NONE, 0, TRUE, &s_rtDepth, NULL)))
+            s_rtDepth = NULL;
+    }
     s_dev->ColorFill(s_rtSurf, NULL, D3DCOLOR_XRGB(0, 0, 0));
     return true;
 }
 
 static void release_all()
 {
+    gpu_bridge_on_device_destroy();
     rt_release();
     if (s_pic) s_pic->Release();
     s_pic = NULL;
@@ -203,6 +214,7 @@ static bool open_device(char *why, size_t cap)
               s_wnd, s_pp.BackBufferWidth, s_pp.BackBufferHeight, fmt_name(bbFmt), used == 0 ? "hardware" : "software",
               g_cfg.vsync ? "on" : "off", g_cfg.vsync ? "one" : "immediate",
               s_have565 ? "R5G6B5" : "X8R8G8B8 (converted)", s_pow2 ? "power-of-two" : "any size", s_maxTexW, s_maxTexH);
+    gpu_bridge_on_device_ready(s_dev, s_imgW, s_imgH);
     return true;
 }
 
@@ -374,6 +386,7 @@ static int recreate(const char *why)
 // new back buffer size (client resized) or a lost device that can be reset now
 static int reset(int cw, int ch, const char *why)
 {
+    gpu_bridge_on_device_lost();
     rt_release();   // default-pool resources must be gone before Reset
     D3DPRESENT_PARAMETERS pp = s_pp;
     pp.BackBufferWidth = cw;
@@ -395,6 +408,7 @@ static int reset(int cw, int ch, const char *why)
         log_event("d3d9: Reset #%ld (%s): back buffer %dx%d", s_resets, why, cw, ch);
     if (s_imgW > 0 && !rt_create())
         return recreate("render target after Reset");
+    gpu_bridge_on_device_reset(s_dev, s_imgW, s_imgH);
     return D3D9_OK;
 }
 
@@ -428,14 +442,17 @@ int d3d9_draw(int cw, int ch, const RECT &vp, bool haveImage, bool linear)
     if (FAILED(s_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb)
         return recreate("GetBackBuffer failed");
     if (image) {
-        // pass 1: the picture 1:1 into the game-sized target; a hook drawing at this EndScene draws in game coordinates
+        // pass 1: the picture 1:1 into the game-sized target; GPU bridge & hooks draw in game coordinates
         s_dev->SetRenderTarget(0, s_rtSurf);
+        s_dev->SetDepthStencilSurface(s_rtDepth);
         set_viewport(s_imgW, s_imgH);
         set_states(false);
         if (SUCCEEDED(s_dev->BeginScene())) {
             draw_quad(s_pic, 0.f, 0.f, (float)s_imgW, (float)s_imgH, (float)s_imgW / s_texW, (float)s_imgH / s_texH);
+            gpu_bridge_on_render_pass1(s_dev, s_rtSurf, s_rtDepth, s_pic, s_imgW, s_imgH, s_texW, s_texH);
             s_dev->EndScene();
         }
+        s_dev->SetDepthStencilSurface(NULL);
     }
     // pass 2: the target into the back buffer at the viewport, black around it
     s_dev->SetRenderTarget(0, bb);
@@ -483,4 +500,10 @@ void d3d9_report(double seconds)
               seconds, s_presents, seconds > 0 ? s_presents / seconds : 0.0, s_presentsTotal, s_lostN, s_resets, s_recreates,
               s_lost ? " - lost now" : "");
     s_presents = 0;
+}
+
+void d3d9_counters(long *lost, long *resets)
+{
+    if (lost) *lost = s_lostN;
+    if (resets) *resets = s_resets;
 }

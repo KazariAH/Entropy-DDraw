@@ -7,6 +7,44 @@
 #include <ddraw.h>
 #include <stdio.h>
 #include <string.h>
+#include "../src/gpu_bridge.h"
+
+struct BridgeProbe {
+    volatile LONG ready, lost, reset, destroy, pass1;
+    volatile LONG validArgs;
+};
+
+static void __cdecl probe_ready(void *u, IDirect3DDevice9 *dev, int, int)
+{
+    BridgeProbe *p = (BridgeProbe *)u;
+    if (dev) InterlockedIncrement(&p->ready);
+}
+
+static void __cdecl probe_lost(void *u)
+{
+    InterlockedIncrement(&((BridgeProbe *)u)->lost);
+}
+
+static void __cdecl probe_reset(void *u, IDirect3DDevice9 *dev, int, int)
+{
+    BridgeProbe *p = (BridgeProbe *)u;
+    if (dev) InterlockedIncrement(&p->reset);
+}
+
+static void __cdecl probe_destroy(void *u)
+{
+    InterlockedIncrement(&((BridgeProbe *)u)->destroy);
+}
+
+static void __cdecl probe_pass1(
+    void *u, IDirect3DDevice9 *dev, IDirect3DSurface9 *rt, IDirect3DSurface9 *depth,
+    IDirect3DTexture9 *pic, int gw, int gh, int tw, int th)
+{
+    BridgeProbe *p = (BridgeProbe *)u;
+    InterlockedIncrement(&p->pass1);
+    if (dev && rt && depth && pic && gw > 0 && gh > 0 && tw >= gw && th >= gh)
+        InterlockedIncrement(&p->validArgs);
+}
 
 static int g_fail, g_pass;
 #define CHECK(c)                                                                 \
@@ -514,6 +552,25 @@ int main(int argc, char **argv)
     // Direct3D 9 device, then resized (back buffer Reset); checked in ddraw.log below
     bool d3d9Run = GetEnvironmentVariableA("QDD_D3D9", NULL, 0) > 0;
     if (d3d9Run) {
+        typedef const EntropyGpuBridge *(__cdecl *PFN_GetBridge)(void);
+        PFN_GetBridge getBridge = (PFN_GetBridge)GetProcAddress(m, "EntropyGpu_GetBridge");
+        const EntropyGpuBridge *bridge = getBridge ? getBridge() : NULL;
+        CHECK(bridge != NULL && bridge->version == ENTROPY_GPU_BRIDGE_VERSION &&
+              bridge->structSize >= sizeof(EntropyGpuBridge));
+        BridgeProbe probe;
+        memset(&probe, 0, sizeof(probe));
+        if (bridge) {
+            EntropyGpuCallbacks cb;
+            memset(&cb, 0, sizeof(cb));
+            cb.structSize = sizeof(cb);
+            cb.userData = &probe;
+            cb.onDeviceReady = probe_ready;
+            cb.onDeviceLost = probe_lost;
+            cb.onDeviceReset = probe_reset;
+            cb.onDeviceDestroy = probe_destroy;
+            cb.onRenderPass1 = probe_pass1;
+            CHECK(bridge->registerCallbacks(&cb) == 1);
+        }
         IDirectDraw *dd3 = NULL;
         CHECK(create(NULL, &dd3, NULL) == DD_OK && dd3);
         if (dd3) {
@@ -531,6 +588,14 @@ int main(int argc, char **argv)
                 CHECK(p3->Blt(NULL, NULL, NULL, DDBLT_COLORFILL, &fx) == DD_OK);
             }
             Sleep(400);
+            if (bridge) {
+                CHECK(bridge->isD3d9Active() == 1);
+                EntropyGpuStats st;
+                memset(&st, 0, sizeof(st));
+                st.structSize = sizeof(st);
+                bridge->getStats(&st);
+                CHECK(st.backendKind == ENTROPY_GPU_BACKEND_D3D9 && st.presentCount >= 1 && st.gameW > 0 && st.gameH > 0);
+            }
             // the game's own SetWindowPos is ignored (import hooked): the real one, as when the user resizes the window
             typedef BOOL(WINAPI * PFN_SetWindowPos)(HWND, HWND, int, int, int, int, UINT);
             PFN_SetWindowPos swp = (PFN_SetWindowPos)GetProcAddress(GetModuleHandleA("user32.dll"), "SetWindowPos");
@@ -538,6 +603,13 @@ int main(int argc, char **argv)
             Sleep(400);
             if (p3) p3->Release();
             dd3->Release();   // render thread stopped, ddraw.log written
+            if (bridge) {
+                printf("  gpu_bridge: ready=%ld pass1=%ld valid=%ld lost=%ld reset=%ld destroy=%ld\n",
+                       probe.ready, probe.pass1, probe.validArgs, probe.lost, probe.reset, probe.destroy);
+                CHECK(probe.ready >= 1 && probe.pass1 >= 1 && probe.validArgs >= 1);
+                CHECK(probe.lost >= 1 && probe.reset >= 1 && probe.destroy >= 1);
+                CHECK(bridge->registerCallbacks(NULL) == 1);
+            }
         }
     }
     // Q180 showpaint (first run, defaults fixchilds=1 childpaint=1 showpaint=1): a child "dialog" that paints nothing

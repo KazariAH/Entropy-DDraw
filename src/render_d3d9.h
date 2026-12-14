@@ -21,3 +21,4 @@ long long d3d9_upload(const BYTE *shadow, int pitch, int bpp, const DWORD *lut8,
 int d3d9_draw(int cw, int ch, const RECT &vp, bool haveImage, bool linear);
 int d3d9_present();
 void d3d9_report(double seconds);                    // one log line with the Present / lost / reset counts
+void d3d9_counters(long *lost, long *resets);

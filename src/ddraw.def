@@ -7,3 +7,4 @@ EXPORTS
     DirectDrawEnumerateW
     DirectDrawEnumerateExA
     DirectDrawEnumerateExW
+    EntropyGpu_GetBridge

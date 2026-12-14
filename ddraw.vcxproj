@@ -72,6 +72,7 @@
     <ClCompile Include="src\journal.cpp" />
     <ClCompile Include="src\blit.cpp" />
     <ClCompile Include="src\cursorplan.cpp" />
+    <ClCompile Include="src\gpu_bridge.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="src\qdd.h" />
@@ -81,6 +82,7 @@
     <ClInclude Include="src\journal.h" />
     <ClInclude Include="src\blit.h" />
     <ClInclude Include="src\cursorplan.h" />
+    <ClInclude Include="src\gpu_bridge.h" />
   </ItemGroup>
   <ItemGroup>
     <None Include="src\ddraw.def" />

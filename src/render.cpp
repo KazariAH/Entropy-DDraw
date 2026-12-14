@@ -13,6 +13,7 @@
 #include "qdd.h"
 #include "frameplan.h"
 #include "render_d3d9.h"
+#include "gpu_bridge.h"
 #include <GL/gl.h>
 #include <dwmapi.h>   // DWM_TIMING_INFO only, the function is resolved at run time
 #include <string.h>
@@ -892,8 +893,9 @@ static DWORD WINAPI render_thread(LPVOID)
         log_event("render: GetDC failed (%lu)", GetLastError());
         return 1;
     }
-    // renderer=d3d9: a Direct3D 9 device on the window; when there is none, OpenGL / GDI as with renderer=auto
-    bool useD3D = g_cfg.renderer == RENDERER_D3D9;
+    // renderer=d3d9 (or renderer=auto when GPU bridge client requested D3D9): Direct3D 9 device;
+    // when unavailable, fall back to OpenGL / GDI as with renderer=auto
+    bool useD3D = g_cfg.renderer == RENDERER_D3D9 || (g_cfg.renderer == RENDERER_AUTO && gpu_bridge_wants_d3d9());
     if (useD3D) {
         char why[200];
         if (!d3d9_open(hwnd, why, sizeof(why))) {
@@ -901,6 +903,7 @@ static DWORD WINAPI render_thread(LPVOID)
             useD3D = false;
         }
     }
+    gpu_bridge_set_d3d9_active(useD3D);
     bool useGL = !useD3D && g_cfg.renderer != RENDERER_GDI;
     HGLRC rc = NULL;
     const char *glver = NULL, *ext = NULL;
@@ -1732,6 +1735,7 @@ static DWORD WINAPI render_thread(LPVOID)
             log_event("render: Direct3D 9 is not usable any more - falling back to GDI");
             d3d9_close();
             useD3D = false;
+            gpu_bridge_set_d3d9_active(false);
             s_backend = "GDI";
             texValid = false;
             render_rebuild("Direct3D 9 -> GDI");
@@ -1754,6 +1758,13 @@ static DWORD WINAPI render_thread(LPVOID)
             lastChildPaint = t3;
         }
         stat_add(st, ST_TOTAL, t3 - t0);
+        {
+            long d3dLost = 0, d3dResets = 0;
+            if (useD3D)
+                d3d9_counters(&d3dLost, &d3dResets);
+            int bk = useD3D ? ENTROPY_GPU_BACKEND_D3D9 : useGL ? ENTROPY_GPU_BACKEND_OPENGL : ENTROPY_GPU_BACKEND_GDI;
+            gpu_bridge_record_present(bk, s_imgW, s_imgH, cw, ch, tu1 - tu0, tu2 - tu1, t3 - tu2, t3 - t0, d3dLost, d3dResets);
+        }
         if (lastPresent > 0)
             interval_add(st, t3 - lastPresent, period);
         lastPresent = t3;
@@ -1783,6 +1794,7 @@ static DWORD WINAPI render_thread(LPVOID)
 
     if (useD3D)
         d3d9_close();
+    gpu_bridge_set_d3d9_active(false);
     if (useGL) {
         if (havePbo || pbo[0]) {
             if (glDeleteBuffers_) glDeleteBuffers_(PBO_COUNT, pbo);
